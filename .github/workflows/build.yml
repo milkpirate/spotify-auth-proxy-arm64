@@ -34,7 +34,7 @@ env:
   UPSTREAM: conradludgate/terraform-provider-spotify
   # Bump when the patch changes: the image tag is <upstream version>-<this>, so it is not mistaken
   # for upstream's own image and a changed patch is built again for the same upstream tag.
-  PATCH_REVISION: '1'
+  PATCH_REVISION: '2'
   # The proxy lives in a subdirectory of the provider repository; its Dockerfile is the build context.
   CONTEXT: spotify_auth_proxy
   # The image path: ghcr.io/<owner>/<repository>/spotify-auth-proxy.

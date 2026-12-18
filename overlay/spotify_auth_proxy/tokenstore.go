@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -26,6 +27,17 @@ import (
 
 var saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
+// Right after the pod starts the network to the API server may not be ready yet ("no route to
+// host"), so loading is tried again for a while.
+var (
+	restoreAttempts = 10
+	restoreDelay    = 3 * time.Second
+)
+
+// permanentError is one that trying again does not help with: not in a cluster, or the API server
+// answers 4xx (no such Secret, no permission).
+type permanentError struct{ error }
+
 func tokenSecret() string { return os.Getenv("SPOTIFY_PROXY_TOKEN_SECRET") }
 
 // restoreLogin makes the saved login, if there is one, the token source.
@@ -33,7 +45,17 @@ func restoreLogin() {
 	if tokenSecret() == "" {
 		return
 	}
-	tok, err := loadToken()
+	var tok *oauth2.Token
+	var err error
+	for i := 1; ; i++ {
+		tok, err = loadToken()
+		var permanent permanentError
+		if err == nil || errors.As(err, &permanent) || i >= restoreAttempts {
+			break
+		}
+		fmt.Printf("Could not load the saved login (attempt %d of %d): %v\n", i, restoreAttempts, err)
+		time.Sleep(restoreDelay)
+	}
 	if err != nil {
 		fmt.Println("Could not load the saved login:", err)
 		return
@@ -60,7 +82,7 @@ func kubeRequest(method string, body []byte) (*http.Response, error) {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	ns, err := os.ReadFile(saDir + "/namespace")
 	if host == "" || err != nil {
-		return nil, fmt.Errorf("not running in a cluster")
+		return nil, permanentError{fmt.Errorf("not running in a cluster")}
 	}
 	ca, err := os.ReadFile(saDir + "/ca.crt")
 	if err != nil {
@@ -98,7 +120,11 @@ func loadToken() (*oauth2.Token, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("reading the secret: %s", res.Status)
+		err := fmt.Errorf("reading the secret: %s", res.Status)
+		if res.StatusCode < 500 {
+			return nil, permanentError{err}
+		}
+		return nil, err
 	}
 	var secret struct {
 		Data map[string][]byte `json:"data"`

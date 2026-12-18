@@ -39,7 +39,7 @@ The patch applies to upstream `v0.2.7`; the build fails if a newer tag changes t
 - Weekly (Monday 04:41 UTC) for the latest upstream `vX.Y.Z` tag; nothing happens if that version is
   already published. By hand: Actions, "Build arm64", `ref` for a given tag, `force` to rebuild.
 - Result: `ghcr.io/<owner>/<repo>/spotify-auth-proxy:<version>-<patch revision>`: upstream's tag
-  without the `v` plus `PATCH_REVISION` from `build.yml` (`v0.2.7` gives `0.2.7-1`). Bump the
+  without the `v` plus `PATCH_REVISION` from `build.yml` (`v0.2.7` gives `0.2.7-2`). Bump the
   revision when the patch changes.
 - Upstream has a `v0.2.7` tag but never published an image for it; this builds it.
 
@@ -56,7 +56,7 @@ Override the image in the Helm chart's values:
 ```yaml
 image:
   repository: ghcr.io/<owner>/spotify-auth-proxy-arm64/spotify-auth-proxy
-  tag: "0.2.7-1"
+  tag: "0.2.7-2"
 ```
 
 and set `SPOTIFY_PROXY_TOKEN_SECRET` (the chart has no value for extra environment variables).
