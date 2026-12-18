@@ -40,8 +40,33 @@ type permanentError struct{ error }
 
 func tokenSecret() string { return os.Getenv("SPOTIFY_PROXY_TOKEN_SECRET") }
 
+// printPortForwardHint prints, right below upstream's "Auth URL:" line, the kubectl command that
+// makes that URL reachable. Only when running in a cluster and the base URI points at localhost
+// (otherwise the URL is reachable some other way). The Service name is not known to the pod:
+// SPOTIFY_PROXY_SERVICE, default "spotify-auth-proxy" (the Helm chart's name).
+func printPortForwardHint() {
+	ns, err := os.ReadFile(saDir + "/namespace")
+	if err != nil || envCfg == nil || envCfg.BaseURL == nil {
+		return
+	}
+	if h := envCfg.BaseURL.Hostname(); h != "localhost" && h != "127.0.0.1" {
+		return
+	}
+	svc := os.Getenv("SPOTIFY_PROXY_SERVICE")
+	if svc == "" {
+		svc = "spotify-auth-proxy"
+	}
+	local := envCfg.BaseURL.Port()
+	if local == "" {
+		local = "80"
+	}
+	fmt.Printf("To log in, run this on your machine, then open the Auth URL above:\n  kubectl -n %s port-forward svc/%s %s:27228\n",
+		strings.TrimSpace(string(ns)), svc, local)
+}
+
 // restoreLogin makes the saved login, if there is one, the token source.
 func restoreLogin() {
+	printPortForwardHint()
 	if tokenSecret() == "" {
 		return
 	}
