@@ -18,7 +18,8 @@ Upstream's proxy keeps the Spotify login in memory only, so every restart needs 
 browser. The patch keeps it in a Kubernetes Secret. It is kept small on purpose, so a new upstream
 release is unlikely to break it: the code is in a new file,
 [`overlay/spotify_auth_proxy/tokenstore.go`](overlay/spotify_auth_proxy/tokenstore.go) (standard
-library plus the `oauth2` package upstream already uses), copied into the checkout by the build, and
+library plus the `oauth2` package upstream already uses), copied into the checkout by the build
+(`tokenstore.go`, `loginhint.go` and `accesstoken.go`), and
 [`patches/token-secret.patch`](patches/token-secret.patch) changes upstream's files in three places only:
 
 - `main.go`: a call `restoreLogin()` before the HTTP handlers are set up, and `persistLogin(token)`
@@ -30,9 +31,22 @@ library plus the `oauth2` package upstream already uses), copied into the checko
   the OAuth token). Unset: upstream's behaviour, unchanged.
 - At start the token is read from it ("Restored the saved login" in the log); after a login, and
   whenever Spotify rotates the refresh token, it is written back.
-- The Secret must exist (the patch does not create it). The pod's service account needs `get` and
-  `patch` on that one Secret, nothing else (a `Role` with `resourceNames`).
-- A missing Secret, missing permission or API error is logged and does not stop the proxy.
+- The Secret is created by the proxy on the first login if it is missing (a `get` of a missing Secret
+  just means "no saved login"). The pod's service account needs `get` and `patch` on that one Secret
+  (`Role` with `resourceNames`) and `create` on `secrets`: Kubernetes RBAC cannot limit `create` to a
+  name, so that is a separate rule without `resourceNames` (it lets the proxy create any Secret of its
+  namespace, nothing more).
+- A missing permission or API error is logged and does not stop the proxy.
+- While there is no working login (none saved yet, or a refresh fails), the proxy puts annotations on
+  that Secret, and removes them after a login: `spotify-auth-proxy.local/login-reason`, `login-url`
+  (the Auth URL with the one-time token of this start) and `port-forward` (the kubectl command; its
+  Service name is `SPOTIFY_PROXY_SERVICE`, default `spotify-auth-proxy`). This needs only the
+  `patch` permission above.
+- `GET /api/v1/token/access` (same Basic authentication as upstream's token endpoint) answers with
+  `access_token`, `token_type` and `expiry` only. Upstream's `/api/v1/token/terraform` also returns the
+  refresh token, which a client that stores responses would then store. Added by
+  [`accesstoken.go`](overlay/spotify_auth_proxy/accesstoken.go), registered in its `init()`, so
+  `main.go` stays as it is.
 
 The patch applies to upstream `v0.2.7`; the build fails if a newer tag changes the lines it touches.
 

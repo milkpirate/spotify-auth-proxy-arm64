@@ -5,7 +5,8 @@ package main
 //
 // With SPOTIFY_PROXY_TOKEN_SECRET set, the token is kept in the key "token" of that Secret, in the
 // pod's own namespace, through the Kubernetes API with the pod's service account (no client
-// library). The Secret must exist; the service account needs get and patch on it.
+// library). The Secret is created on the first login if it is missing; the service account needs
+// get and patch on it and create on secrets (create cannot be limited to one name in RBAC).
 
 import (
 	"bytes"
@@ -40,17 +41,17 @@ type permanentError struct{ error }
 
 func tokenSecret() string { return os.Getenv("SPOTIFY_PROXY_TOKEN_SECRET") }
 
-// printPortForwardHint prints, right below upstream's "Auth URL:" line, the kubectl command that
-// makes that URL reachable. Only when running in a cluster and the base URI points at localhost
-// (otherwise the URL is reachable some other way). The Service name is not known to the pod:
-// SPOTIFY_PROXY_SERVICE, default "spotify-auth-proxy" (the Helm chart's name).
-func printPortForwardHint() {
+// portForwardCommand is the kubectl command that makes the Auth URL reachable. Empty when not
+// running in a cluster or when the base URI does not point at localhost (then the URL is
+// reachable some other way). The Service name is not known to the pod: SPOTIFY_PROXY_SERVICE,
+// default "spotify-auth-proxy" (the Helm chart's name).
+func portForwardCommand() string {
 	ns, err := os.ReadFile(saDir + "/namespace")
 	if err != nil || envCfg == nil || envCfg.BaseURL == nil {
-		return
+		return ""
 	}
 	if h := envCfg.BaseURL.Hostname(); h != "localhost" && h != "127.0.0.1" {
-		return
+		return ""
 	}
 	svc := os.Getenv("SPOTIFY_PROXY_SERVICE")
 	if svc == "" {
@@ -60,8 +61,15 @@ func printPortForwardHint() {
 	if local == "" {
 		local = "80"
 	}
-	fmt.Printf("To log in, run this on your machine, then open the Auth URL above:\n  kubectl -n %s port-forward svc/%s %s:27228\n",
-		strings.TrimSpace(string(ns)), svc, local)
+	return fmt.Sprintf("kubectl -n %s port-forward svc/%s %s:27228", strings.TrimSpace(string(ns)), svc, local)
+}
+
+// printPortForwardHint prints, right below upstream's "Auth URL:" line, that command.
+func printPortForwardHint() {
+	if cmd := portForwardCommand(); cmd != "" {
+		fmt.Println("To log in, run this on your machine, then open the Auth URL above:")
+		fmt.Println("  " + cmd)
+	}
 }
 
 // restoreLogin makes the saved login, if there is one, the token source.
@@ -88,7 +96,10 @@ func restoreLogin() {
 	if tok != nil {
 		source = &savingSource{src: config.TokenSource(context.Background(), tok), saved: tok.RefreshToken}
 		fmt.Println("Restored the saved login")
+		clearLoginHint()
+		return
 	}
+	setLoginHint("no saved login yet")
 }
 
 // persistLogin saves a new login and keeps saving the token source's refreshed tokens.
@@ -101,9 +112,11 @@ func persistLogin(tok *oauth2.Token) {
 		return
 	}
 	source = &savingSource{src: source, saved: tok.RefreshToken}
+	clearLoginHint()
 }
 
-func kubeRequest(method string, body []byte) (*http.Response, error) {
+// kubeRequest calls the Secret (create: false) or, to create it, the Secrets collection.
+func kubeRequest(method string, create bool, body []byte) (*http.Response, error) {
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	ns, err := os.ReadFile(saDir + "/namespace")
 	if host == "" || err != nil {
@@ -120,15 +133,21 @@ func kubeRequest(method string, body []byte) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := fmt.Sprintf("https://%s/api/v1/namespaces/%s/secrets/%s",
-		net.JoinHostPort(host, port), strings.TrimSpace(string(ns)), tokenSecret())
+	u := fmt.Sprintf("https://%s/api/v1/namespaces/%s/secrets",
+		net.JoinHostPort(host, port), strings.TrimSpace(string(ns)))
+	if !create {
+		u += "/" + tokenSecret()
+	}
 	req, err := http.NewRequest(method, u, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(sa)))
-	if method == http.MethodPatch {
+	switch method {
+	case http.MethodPatch:
 		req.Header.Set("Content-Type", "application/merge-patch+json")
+	case http.MethodPost:
+		req.Header.Set("Content-Type", "application/json")
 	}
 	client := &http.Client{
 		Timeout:   10 * time.Second,
@@ -137,13 +156,16 @@ func kubeRequest(method string, body []byte) (*http.Response, error) {
 	return client.Do(req)
 }
 
-// loadToken returns the saved token, or nil if the Secret has none yet.
+// loadToken returns the saved token, or nil if there is no Secret or it has none yet.
 func loadToken() (*oauth2.Token, error) {
-	res, err := kubeRequest(http.MethodGet, nil)
+	res, err := kubeRequest(http.MethodGet, false, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
 	if res.StatusCode != http.StatusOK {
 		err := fmt.Errorf("reading the secret: %s", res.Status)
 		if res.StatusCode < 500 {
@@ -178,15 +200,57 @@ func saveToken(tok *oauth2.Token) error {
 	if err != nil {
 		return err
 	}
-	res, err := kubeRequest(http.MethodPatch, body)
+	res, err := kubeRequest(http.MethodPatch, false, body)
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return createToken(data)
+	}
+	return fmt.Errorf("writing the secret: %s", res.Status)
+}
+
+// createToken creates the Secret with the token, the first time. If it was created meanwhile
+// (409), the token is patched into it.
+func createToken(data []byte) error {
+	body, err := json.Marshal(map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata":   map[string]string{"name": tokenSecret()},
+		"type":       "Opaque",
+		"data":       map[string][]byte{"token": data},
+	})
+	if err != nil {
+		return err
+	}
+	res, err := kubeRequest(http.MethodPost, true, body)
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusCreated, http.StatusOK:
+		return nil
+	case http.StatusConflict:
+		patch, err := json.Marshal(map[string]map[string][]byte{"data": {"token": data}})
+		if err != nil {
+			return err
+		}
+		res, err := kubeRequest(http.MethodPatch, false, patch)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		if res.StatusCode == http.StatusOK {
+			return nil
+		}
 		return fmt.Errorf("writing the secret: %s", res.Status)
 	}
-	return nil
+	return fmt.Errorf("creating the secret: %s", res.Status)
 }
 
 // savingSource saves the token whenever Spotify hands out a new refresh token.
@@ -201,6 +265,7 @@ func (s *savingSource) Token() (*oauth2.Token, error) {
 	defer s.mu.Unlock()
 	tok, err := s.src.Token()
 	if err != nil {
+		setLoginHint("the saved login no longer works: " + err.Error())
 		return nil, err
 	}
 	if tok.RefreshToken != s.saved {

@@ -3,7 +3,7 @@
 # this repository's ghcr.io namespace: ghcr.io/<owner>/<repo>/spotify-auth-proxy:<version>.
 #
 # Upstream publishes ghcr.io/conradludgate/spotify-auth-proxy for linux/amd64 only. Nothing of
-# upstream is copied here: the action checks it out at a tag, adds overlay/ (tokenstore.go) and
+# upstream is copied here: the action checks it out at a tag, adds overlay/ (the Go files) and
 # applies patches/token-secret.patch (together they keep the Spotify login in a Kubernetes Secret,
 # so it survives restarts) and builds upstream's Dockerfile for linux/arm64, natively on an arm64
 # runner (no QEMU).
@@ -34,7 +34,7 @@ env:
   UPSTREAM: conradludgate/terraform-provider-spotify
   # Bump when the patch changes: the image tag is <upstream version>-<this>, so it is not mistaken
   # for upstream's own image and a changed patch is built again for the same upstream tag.
-  PATCH_REVISION: '2'
+  PATCH_REVISION: '3'
   # The proxy lives in a subdirectory of the provider repository; its Dockerfile is the build context.
   CONTEXT: spotify_auth_proxy
   # The image path: ghcr.io/<owner>/<repository>/spotify-auth-proxy.
