@@ -42,7 +42,7 @@ env:
 
 jobs:
   prepare:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: read
@@ -90,7 +90,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
     # Native arm64: no emulation.
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     permissions:
       contents: read
       packages: write
